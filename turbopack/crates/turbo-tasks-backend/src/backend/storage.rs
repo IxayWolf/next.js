@@ -15,8 +15,11 @@ use turbo_bincode::TurboBincodeBuffer;
 use turbo_tasks::{FxDashMap, TaskId, backend::CachedTaskTypeArc, event::Event, parallel};
 
 use crate::{
-    backend::storage_schema::{
-        DropPartialOutcome, KeyEvictability, TaskStorage, UnevictableReason, ValueEvictability,
+    backend::{
+        storage_schema::{
+            DropPartialOutcome, KeyEvictability, TaskStorage, UnevictableReason, ValueEvictability,
+        },
+        task_storage_box::TaskStorageBox,
     },
     backing_storage::SnapshotItem,
     database::key_value_database::KeySpace,
@@ -149,14 +152,14 @@ pub struct Storage {
     ///   Contains a copy of the pre-snapshot state that needs to be persisted.
     /// - `None`: Task was first modified during snapshot mode (not part of current snapshot). Will
     ///   be marked as modified at the beginning of the next snapshot cycle.
-    snapshots: FxDashMap<TaskId, Option<Box<TaskStorage>>>,
+    snapshots: FxDashMap<TaskId, Option<TaskStorageBox>>,
     /// The main storage map
     ///
     /// Lock Ordering: Task creation acquires a `task_cache` lock and then inserts into this map.
     /// Because both datastructures are sharded on different keys, the locks are not 'strictly'
     /// ordered but we should treat them as such
     /// Acquiring locks in the opposite order should be defensive
-    map: FxDashMap<TaskId, Box<TaskStorage>>,
+    map: FxDashMap<TaskId, TaskStorageBox>,
     /// A shared event notified whenever any task finishes restoring (successfully or not).
     ///
     /// Threads waiting for another thread's in-progress restore subscribe to this event,
@@ -402,7 +405,7 @@ impl Storage {
     pub fn access_mut(&self, key: TaskId) -> StorageWriteGuard<'_> {
         let inner = match self.map.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(e) => e.into_ref(),
-            dashmap::mapref::entry::Entry::Vacant(e) => e.insert(Box::new(TaskStorage::new())),
+            dashmap::mapref::entry::Entry::Vacant(e) => e.insert(TaskStorageBox::new()),
         };
         StorageWriteGuard {
             storage: self,
@@ -415,7 +418,7 @@ impl Storage {
         key1: TaskId,
         key2: TaskId,
     ) -> (StorageWriteGuard<'_>, StorageWriteGuard<'_>) {
-        let (a, b) = get_multiple_mut(&self.map, key1, key2, || Box::new(TaskStorage::new()));
+        let (a, b) = get_multiple_mut(&self.map, key1, key2, TaskStorageBox::new);
         (
             StorageWriteGuard {
                 storage: self,
@@ -571,7 +574,7 @@ impl Storage {
 
 pub struct StorageWriteGuard<'a> {
     storage: &'a Storage,
-    inner: RefMut<'a, TaskId, Box<TaskStorage>>,
+    inner: RefMut<'a, TaskId, TaskStorageBox>,
 }
 
 impl StorageWriteGuard<'_> {
@@ -644,13 +647,14 @@ impl StorageWriteGuard<'_> {
                 if !flags.any_modified_during_snapshot() {
                     // Snapshot all non-transient fields, carrying the modified bits into
                     // the copy so the iterator knows which categories to persist.
-                    let mut snapshot = self.inner.clone_snapshot();
+                    let mut snapshot =
+                        TaskStorageBox::from_boxed(Box::new(self.inner.clone_snapshot()));
                     snapshot.flags.set_data_modified(flags.data_modified());
                     snapshot.flags.set_meta_modified(flags.meta_modified());
                     snapshot.flags.set_new_task(flags.new_task());
                     self.storage
                         .snapshots
-                        .insert(*self.inner.key(), Some(Box::new(snapshot)));
+                        .insert(*self.inner.key(), Some(snapshot));
                 }
                 self.inner
                     .flags
