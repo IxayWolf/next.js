@@ -17,9 +17,10 @@ use turbo_tasks::{FxDashMap, TaskId, backend::CachedTaskTypeArc, event::Event, p
 use crate::{
     backend::{
         storage_schema::{
-            DropPartialOutcome, KeyEvictability, TaskStorage, UnevictableReason, ValueEvictability,
+            DropPartialOutcome, KeyEvictability, TaskStorageInner, UnevictableReason,
+            ValueEvictability,
         },
-        task_storage_box::TaskStorageBox,
+        task_storage::TaskStorage,
     },
     backing_storage::SnapshotItem,
     database::key_value_database::KeySpace,
@@ -152,14 +153,14 @@ pub struct Storage {
     ///   Contains a copy of the pre-snapshot state that needs to be persisted.
     /// - `None`: Task was first modified during snapshot mode (not part of current snapshot). Will
     ///   be marked as modified at the beginning of the next snapshot cycle.
-    snapshots: FxDashMap<TaskId, Option<TaskStorageBox>>,
+    snapshots: FxDashMap<TaskId, Option<TaskStorage>>,
     /// The main storage map
     ///
     /// Lock Ordering: Task creation acquires a `task_cache` lock and then inserts into this map.
     /// Because both datastructures are sharded on different keys, the locks are not 'strictly'
     /// ordered but we should treat them as such
     /// Acquiring locks in the opposite order should be defensive
-    map: FxDashMap<TaskId, TaskStorageBox>,
+    map: FxDashMap<TaskId, TaskStorage>,
     /// A shared event notified whenever any task finishes restoring (successfully or not).
     ///
     /// Threads waiting for another thread's in-progress restore subscribe to this event,
@@ -218,7 +219,7 @@ impl Storage {
     /// This is used after persisting a snapshot: _during_snapshot flags represent changes
     /// that occurred concurrently and were not included in the persisted snapshot, so they
     /// must be carried forward as `modified` for the next snapshot cycle.
-    fn promote_during_snapshot_flags(&self, task: &mut TaskStorage, shard_idx: usize) {
+    fn promote_during_snapshot_flags(&self, task: &mut TaskStorageInner, shard_idx: usize) {
         let already_modified = task.flags.any_modified();
         let mut promoted = false;
         if task.flags.meta_modified_during_snapshot() {
@@ -256,7 +257,7 @@ impl Storage {
     /// dropped.
     ///
     /// `process` is called while holding a read lock on the task storage, so it can access
-    /// the TaskStorage directly without cloning.
+    /// the TaskStorageInner directly without cloning.
     ///
     /// Both callbacks receive a mutable scratch buffer that can be reused across iterations
     /// to avoid repeated allocations.
@@ -266,7 +267,7 @@ impl Storage {
     /// empty `SnapshotItem`s (this is rare and only happens under error conditions).
     pub fn take_snapshot<
         'l,
-        P: for<'a> Fn(TaskId, &'a TaskStorage, &mut TurboBincodeBuffer) -> SnapshotItem + Sync,
+        P: for<'a> Fn(TaskId, &'a TaskStorageInner, &mut TurboBincodeBuffer) -> SnapshotItem + Sync,
     >(
         &'l self,
         guard: SnapshotGuard<'l>,
@@ -405,7 +406,7 @@ impl Storage {
     pub fn access_mut(&self, key: TaskId) -> StorageWriteGuard<'_> {
         let inner = match self.map.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(e) => e.into_ref(),
-            dashmap::mapref::entry::Entry::Vacant(e) => e.insert(TaskStorageBox::new()),
+            dashmap::mapref::entry::Entry::Vacant(e) => e.insert(TaskStorage::new()),
         };
         StorageWriteGuard {
             storage: self,
@@ -418,7 +419,7 @@ impl Storage {
         key1: TaskId,
         key2: TaskId,
     ) -> (StorageWriteGuard<'_>, StorageWriteGuard<'_>) {
-        let (a, b) = get_multiple_mut(&self.map, key1, key2, TaskStorageBox::new);
+        let (a, b) = get_multiple_mut(&self.map, key1, key2, TaskStorage::new);
         (
             StorageWriteGuard {
                 storage: self,
@@ -440,7 +441,7 @@ impl Storage {
     /// Evict tasks from in-memory storage after a successful snapshot.
     ///
     /// Iterates all tasks and applies the eviction level returned by
-    /// `TaskStorage::evictability()`:
+    /// `TaskStorageInner::evictability()`:
     /// - `Full`: remove from map entirely
     /// - `DataAndMeta`: drop both data and meta fields, keep task in map
     /// - `DataOnly`: drop data fields only
@@ -574,7 +575,7 @@ impl Storage {
 
 pub struct StorageWriteGuard<'a> {
     storage: &'a Storage,
-    inner: RefMut<'a, TaskId, TaskStorageBox>,
+    inner: RefMut<'a, TaskId, TaskStorage>,
 }
 
 impl StorageWriteGuard<'_> {
@@ -664,7 +665,7 @@ impl StorageWriteGuard<'_> {
 }
 
 impl Deref for StorageWriteGuard<'_> {
-    type Target = TaskStorageBox;
+    type Target = TaskStorage;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
@@ -766,7 +767,7 @@ pub struct SnapshotShard<'l, P> {
 
 impl<'l, P> IntoIterator for SnapshotShard<'l, P>
 where
-    P: Fn(TaskId, &TaskStorage, &mut TurboBincodeBuffer) -> SnapshotItem + Sync,
+    P: Fn(TaskId, &TaskStorageInner, &mut TurboBincodeBuffer) -> SnapshotItem + Sync,
 {
     type Item = SnapshotItem;
     type IntoIter = SnapshotShardIter<'l, P>;
@@ -789,7 +790,7 @@ pub struct SnapshotShardIter<'l, P> {
 
 impl<'l, P> Iterator for SnapshotShardIter<'l, P>
 where
-    P: Fn(TaskId, &TaskStorage, &mut TurboBincodeBuffer) -> SnapshotItem + Sync,
+    P: Fn(TaskId, &TaskStorageInner, &mut TurboBincodeBuffer) -> SnapshotItem + Sync,
 {
     type Item = SnapshotItem;
 
@@ -852,7 +853,7 @@ mod tests {
     /// silently skip items via the "encoding failed" error path.
     fn dummy_process(
         task_id: TaskId,
-        _: &super::TaskStorage,
+        _: &super::TaskStorageInner,
         _: &mut TurboBincodeBuffer,
     ) -> SnapshotItem {
         SnapshotItem {
